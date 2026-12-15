@@ -12,6 +12,7 @@ def fake_template():
     b = Workbook()
     s = b.active
     s.title = 'Hoja1'
+    s['B14'] = 'CÓDIGO'
     s['H14'] = 'DOCUMENTO IDENTIDAD'
     s['U14'] = 'Nivel de Calificacion Global'
     s.merge_cells('U14:U15')
@@ -64,10 +65,19 @@ def test_edits_scoring_original_without_dropping_rows():
 
 
 def test_refuses_previous_additions():
-    b = Workbook();s=b.active;s.title='Hoja1';s['H14']='DOCUMENTO IDENTIDAD';s['U14']='Nivel de Calificacion Global';s['V14']='PEP'
+    b = Workbook();s=b.active;s.title='Hoja1';s['B14']='CÓDIGO';s['H14']='DOCUMENTO IDENTIDAD';s['U14']='Nivel de Calificacion Global';s['V14']='PEP'
     buf=BytesIO();b.save(buf)
     with pytest.raises(ValueError,match='ya contiene columnas'):
         make_scoring_original(buf.getvalue(),fake_result())
+
+
+def test_refuses_to_overwrite_data_in_the_added_columns():
+    workbook = load_workbook(BytesIO(fake_template()))
+    workbook.active['AC21'] = 'Revisión previa'
+    output = BytesIO()
+    workbook.save(output)
+    with pytest.raises(ValueError, match='Hay datos en V:AC'):
+        make_scoring_original(output.getvalue(), fake_result())
 
 
 def test_1900_date_is_not_admitted():

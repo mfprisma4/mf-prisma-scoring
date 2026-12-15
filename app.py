@@ -13,9 +13,12 @@ import pandas as pd
 import streamlit as st
 
 from src.consolidation import consolidate, clean_doc
-from src.reporting import build_scoring_report, make_report
+from src.reporting import build_scoring_report
 from src.scoring_original import make_scoring_original
-from src.sources import SPECS, SourceSchemaError, read_source, source_manifest
+from src.sources import (
+    SPECS, SourceMatch, SourceSchemaError, detect_sources, duplicate_source_errors,
+    read_source, source_manifest,
+)
 
 ROOT = Path(__file__).resolve().parent
 LOGO = ROOT / "assets" / "logo_empresa.png"
@@ -49,19 +52,9 @@ def normalized_filename(filename: str) -> str:
     return "".join(c for c in folded if not unicodedata.combining(c)).replace("-", "_").replace(" ", "_")
 
 
-def detect_role(filename: str) -> str | None:
-    name = normalized_filename(filename)
-    if "relacionad" in name:
-        return "relacionados"
-    if "data_full" in name or ("full" in name and "2026" in name):
-        return "listas"
-    if "cartera" in name:
-        return "cartera"
-    if "ahorro" in name:
-        return "ahorros"
-    if "scoring" in name or "resumen" in name:
-        return "scoring"
-    return None
+@st.cache_data(show_spinner=False, max_entries=32)
+def identify_source(content: bytes, filename: str) -> tuple[SourceMatch, ...]:
+    return detect_sources(content, filename)
 
 
 def scoring_month(filename: str) -> str:
@@ -82,51 +75,69 @@ uploaded = st.file_uploader(
     "Cargar las 5 bases de trabajo",
     type=["xlsx"],
     accept_multiple_files=True,
-    help="Puedes seleccionar los cinco archivos a la vez. Se reconocen por sus nombres: Resumen, Cartera, Ahorros, Data_Full y PEP_relacionados.",
+    help="Las bases se reconocen por sus encabezados y posiciones de columnas. Si hay varias opciones compatibles, selecciona la fuente y la hoja.",
 )
-files: dict[str, tuple[str, bytes]] = {}
-unknown: list[str] = []
-repeated: list[str] = []
-for item in uploaded:
-    role = detect_role(item.name)
-    if role is None:
-        unknown.append(item.name)
-    elif role in files:
-        repeated.append(SPECS[role].title)
+files: dict[str, tuple[str, bytes, str]] = {}
+assignments: list[tuple[str, str, SourceMatch | None]] = []
+for index, item in enumerate(uploaded):
+    content = item.getvalue()
+    digest = sha256(content).hexdigest()
+    match = None
+    try:
+        candidates = identify_source(content, item.name)
+    except SourceSchemaError as exc:
+        st.error(str(exc))
     else:
-        files[role] = (item.name, item.getvalue())
+        if len(candidates) == 1:
+            match = candidates[0]
+            st.caption(f"{item.name} · {SPECS[match.role].title} · {match.sheet}")
+        else:
+            match = st.selectbox(
+                f"Fuente y hoja para {item.name}", candidates, index=None,
+                format_func=lambda option: f"{SPECS[option.role].title} · {option.sheet}",
+                placeholder="Selecciona una opción compatible",
+                key=f"source_{index}_{digest}",
+            )
+        if match is not None:
+            files.setdefault(match.role, (item.name, content, match.sheet))
+    assignments.append((item.name, digest, match))
 
 loaded = len(files)
 st.caption(f"**{loaded} de 5 bases reconocidas** · " + "  ·  ".join(
     f"{'✓' if r in files else '○'} {SPECS[r].title}" for r in ROLES
 ))
-if unknown or repeated:
-    st.error("Hay archivos que no se pudieron asignar: " + ", ".join(unknown + repeated) + ". Revisa sus nombres y elimina duplicados.")
+duplicate_errors = duplicate_source_errors(assignments)
+for error in duplicate_errors:
+    st.error(error)
+if len(uploaded) > len(ROLES):
+    st.error("Carga exactamente cinco archivos, uno por categoría.")
 
-ready = loaded == 5 and not unknown and not repeated
+ready = loaded == len(uploaded) == len(ROLES) and not duplicate_errors
 clicked = st.button("Procesar bases", type="primary", disabled=not ready)
-current_signature = tuple((r, sha256(data).hexdigest()) for r, (_, data) in sorted(files.items()))
+current_signature = tuple(sorted(
+    (match.role, match.sheet, filename, digest) for filename, digest, match in assignments if match is not None
+))
 
 if clicked:
     try:
         with st.spinner("Relacionando socios y verificando coincidencias..."):
             raw = {}
             for role in ("cartera", "ahorros", "scoring"):
-                filename, content = files[role]
-                raw[role] = read_source(content, role, filename)
+                filename, content, sheet_name = files[role]
+                raw[role] = read_source(content, role, filename, sheet_name=sheet_name)
             match_docs = set().union(*(set(f.documento.map(clean_doc)) for f in raw.values()))
             match_docs.discard("")
             for role in ("listas", "relacionados"):
-                filename, content = files[role]
-                raw[role] = read_source(content, role, filename, match_documents=match_docs)
+                filename, content, sheet_name = files[role]
+                raw[role] = read_source(content, role, filename, match_documents=match_docs, sheet_name=sheet_name)
             result = consolidate(raw)
-            st.session_state["result"] = result
-            st.session_state["manifest"] = source_manifest(files)
-            st.session_state["table"] = build_scoring_report(result)
-            st.session_state["signature"] = current_signature
-            st.session_state["scoring_original_bytes"] = files["scoring"][1]
-            st.session_state["periodo"] = scoring_month(files["scoring"][0])
-            st.session_state.pop("report", None)
+        with st.spinner("Preparando Excel..."):
+            filename, original, sheet_name = files["scoring"]
+            report = make_scoring_original(original, result, periodo=scoring_month(filename), sheet_name=sheet_name)
+        st.session_state.update({
+            "result": result, "manifest": source_manifest(files), "table": build_scoring_report(result),
+            "signature": current_signature, "report": report,
+        })
         st.success("Consolidación finalizada. Ya puedes consultar y descargar el resultado.")
     except (SourceSchemaError, ValueError) as exc:
         st.error(str(exc))
@@ -134,13 +145,13 @@ if clicked:
         st.error(f"No se pudo procesar el archivo ({type(exc).__name__}). Revisa las estructuras de las fuentes.")
 
 result = st.session_state.get("result")
-if result is not None and st.session_state.get("signature") != current_signature:
+if result is not None and (not ready or st.session_state.get("signature") != current_signature):
     result = None
     st.info("Has cambiado los archivos; vuelve a pulsar **Procesar bases** para actualizar los resultados.")
 
 if result is None:
     if not ready:
-        st.caption("Selecciona los cinco Excel y pulsa **Procesar bases**. No es necesario cargar cada uno en una pantalla distinta.")
+        st.caption("Carga un Excel por categoría y resuelve las asignaciones pendientes para habilitar **Procesar bases**.")
 else:
     base = result.socios
     table = st.session_state["table"]
@@ -157,9 +168,6 @@ else:
     with top:
         st.subheader("Resultado consolidado")
     with download_col:
-        if "report" not in st.session_state:
-            with st.spinner("Preparando Excel..."):
-                st.session_state["report"] = make_scoring_original(st.session_state["scoring_original_bytes"], result, periodo=st.session_state["periodo"])
         st.download_button(
             "Descargar Scoring enriquecido", st.session_state["report"],
             file_name="MF_PRISMA_Scoring_Original_Enriquecido.xlsx",

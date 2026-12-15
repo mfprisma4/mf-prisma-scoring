@@ -2,15 +2,15 @@
 
 **Interfaz simplificada:** una sola pantalla, sin menú lateral y sin páginas separadas.
 
-1. Selecciona simultáneamente los cinco archivos `.xlsx` (Scoring Resumen, Cartera, Ahorros, Data Full, Data PEP relacionados).
-2. Pulsa **Procesar bases**.
+1. Selecciona un archivo `.xlsx` por cada categoría (Scoring Resumen, Cartera, Ahorros, Data Full y PEP relacionados). El sistema comprueba los encabezados y las posiciones de las columnas, aunque cambien los nombres de los archivos, las hojas o el periodo.
+2. Si un archivo tiene varias hojas o categorías compatibles, selecciona la fuente y la hoja. **Procesar bases** se habilita cuando hay una asignación válida por categoría. Corrige los archivos incompatibles o retira los duplicados antes de continuar.
 3. Revisa el resumen y filtra las coincidencias por tipo, o busca un documento.
 4. Pulsa **Descargar Excel**. Las incidencias están en un desplegable opcional.
 
 ### Columnas de fecha confirmadas por Hiomara
 
-- **Cartera**: hoja `Hoja1`, columna **M — Fecha de desembolso**. Para socios con varios créditos, **máxima fecha válida**.
-- **Ahorros**: hoja `Hoja1`, columna **AE — FECHA ULTIMO MOV.**. Para socios con varias cuentas, **máxima fecha válida**.
+- **Cartera**: columna **M — Fecha de desembolso** de la hoja validada. Para socios con varios créditos, **máxima fecha válida**.
+- **Ahorros**: columna **AE — FECHA ULTIMO MOV.** de la hoja validada. Para socios con varias cuentas, **máxima fecha válida**.
 - Los productos de cada socio se conservan al determinar vinculación. La fecha seleccionada no altera la condición de socio activo.
 - Fechas sin valor, ilegibles o del año 1900 no se toman como reales.
 
@@ -48,7 +48,7 @@ Las reglas de socio activo, vigencia PEP y actualización a Régimen Reforzado d
 ### Pruebas
 
 ```powershell
-python -m pytest -q
+python -m pytest -q tests
 ```
 
 

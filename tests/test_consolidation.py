@@ -80,11 +80,14 @@ def test_scoring_conflict_is_not_auto_resolved():
 
 def test_no_crossing_pep_with_incompatible_document_type():
     raw = base_sources()
+    raw["cartera"] = raw["cartera"].drop(columns=["marca_lista"])
     raw["listas"].loc[0, "tipo_documento"] = "RUC"
     result = consolidate(raw)
     assert result.coincidencias.query("categoria == 'PEP_DIRECTO'").empty
-    assert bool(result.socios.set_index("documento").loc["00123456", "pep_marca_operativa"])
-    assert not bool(result.socios.set_index("documento").loc["00123456", "pep_lista_directa"])
+    socio = result.socios.set_index("documento").loc["00123456"]
+    assert socio.marcas_cartera == "" and socio.marcas_ahorros == "PEP"
+    assert bool(socio.pep_marca_operativa)
+    assert not bool(socio.pep_lista_directa)
 
 
 def test_report_has_five_sheets_and_escapes_spreadsheet_formulas():

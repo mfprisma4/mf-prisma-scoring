@@ -17,6 +17,7 @@ from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
 
 from .consolidation import Result, clean_doc, key_for, type_doc, normalized_token
+from .sources import resolve_source_sheet
 
 HEADERS = [
     'PEP', 'Fecha inicio', 'fecha fin', 'familiaridad',
@@ -95,19 +96,21 @@ def _summary_for(key: str, lookup: dict, details_lookup: dict) -> list[object]:
     ]
 
 
-def make_scoring_original(scoring_content: bytes, result: Result, *, periodo: str = "") -> bytes:
+def make_scoring_original(
+    scoring_content: bytes, result: Result, *, periodo: str = "", sheet_name: str | None = None,
+) -> bytes:
     """Retorna el Scoring original enriquecido; una fila original permanece una fila."""
     wb = load_workbook(BytesIO(scoring_content))
-    if 'Hoja1' not in wb.sheetnames:
-        raise ValueError('El scoring debe contener la hoja Hoja1.')
-    sh = wb['Hoja1']
-    if 'Nivel de Calificacion Global' not in str(sh['U14'].value or ''):
-        raise ValueError('Cambió el formato de SOFICOP: no se identifica U14.')
-    if 'DOCUMENTO' not in str(sh['H14'].value or '').upper():
-        raise ValueError('Cambió el formato de SOFICOP: no se identifica H14.')
-    # No pisar datos desconocidos de exportaciones que ya fueron enriquecidas.
-    if any(sh.cell(HEADER_ROW, col).value is not None for col in range(FIRST_COLUMN, FIRST_COLUMN+len(HEADERS))):
-        raise ValueError('El scoring ya contiene columnas desde V; carga el Excel original sin agregaciones.')
+    sh = wb[resolve_source_sheet(wb, 'scoring', sheet_name)]
+    last_added_column = FIRST_COLUMN + len(HEADERS) - 1
+    # Las celdas con estilo y sin valor pueden formar parte de la plantilla original.
+    if sh.max_column >= FIRST_COLUMN and any(
+        cell.value is not None
+        for row in sh.iter_rows(min_row=FIRST_DATA_ROW, min_col=FIRST_COLUMN,
+                                max_col=min(sh.max_column, last_added_column))
+        for cell in row
+    ):
+        raise ValueError('Hay datos en V:AC del Scoring. Carga el Excel original sin agregaciones.')
 
     base = result.socios.set_index('clave', drop=False).to_dict(orient='index')
     details_lookup = defaultdict(list)

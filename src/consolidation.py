@@ -111,7 +111,6 @@ def _agg_base(df: pd.DataFrame, role: str) -> pd.DataFrame:
             agencia_cartera=("agencia", _one_value),
             socio_cartera=("codigo_socio", _one_value),
             nombre_cartera=("nombre", _one_value),
-            marcas_cartera=("marca_lista", _one_value),
         )
     elif role == "ahorros":
         out = g.agg(
@@ -122,10 +121,10 @@ def _agg_base(df: pd.DataFrame, role: str) -> pd.DataFrame:
             agencia_ahorros=("agencia", _one_value),
             socio_ahorros=("codigo_socio", _one_value),
             nombre_ahorros=("nombre", _one_value),
-            marcas_ahorros=("marca_lista", _one_value),
         )
     else:
         raise ValueError("Rol desconocido")
+    out[f"marcas_{role}"] = g["marca_lista"].agg(_one_value) if "marca_lista" in df else ""
     return out.reset_index()
 
 

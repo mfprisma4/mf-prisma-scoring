@@ -86,22 +86,22 @@ def _cell_value(cell, shared: list[str]) -> str:
     return ""
 
 
-def read_filtered(content: bytes, spec, match_documents: set[str]) -> pd.DataFrame:
+def read_filtered(content: bytes, spec, match_documents: set[str], *, sheet_name: str) -> pd.DataFrame:
     """Retiene solo registros cuyo documento aparece en Cartera/Ahorros/Scoring."""
     from .consolidation import clean_doc  # diferido para evitar importación circular
     cols = _columns(spec.columns)
     if len(cols) != len(spec.names):
         raise ValueError("Nombres y columnas no coinciden")
     lookup = dict(zip(cols, spec.names))
-    doc_letter = "D" if spec.sheet.startswith("D.Full") else "F"
-    if doc_letter not in lookup:
+    doc_letter = next((column for column, name in lookup.items() if name == spec.match_field), None)
+    if doc_letter is None:
         raise ValueError("Columna documental sin mapeo")
     date_fields = {"fecha_inicio", "fecha_fin", "fecha_informacion"}
     result_rows = []
     total = 0
     with zipfile.ZipFile(BytesIO(content)) as z:
         shared = _shared_strings(z)
-        sheet_path = _sheet_location(z, spec.sheet)
+        sheet_path = _sheet_location(z, sheet_name)
         with z.open(sheet_path) as source:
             iterator = ET.iterparse(source, events=("end",), tag=NS + "row") if ET is not StdET else ET.iterparse(source, events=("end",))
             for _, elem in iterator:

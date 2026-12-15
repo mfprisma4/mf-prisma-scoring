@@ -1,64 +1,78 @@
-"""Lectores específicos de las cinco fuentes verificadas (octubre/setiembre 2026).
-
-No se infiere una disposición distinta si el proveedor cambia columnas u hojas:
-se detiene la consolidación y se pide revisar el mapeo.
-"""
+"""Identificación y lectura de las cinco plantillas Excel por su estructura."""
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
+import re
+import unicodedata
 
 import pandas as pd
 from openpyxl import load_workbook
+from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter, range_boundaries
 
 
 @dataclass(frozen=True)
 class SourceSpec:
     title: str
-    sheet: str
+    sheet_hint: str
     first_data_row: int
     columns: str
     names: tuple[str, ...]
     header_checks: tuple[tuple[str, str], ...]
-    cutoff: str
+    match_field: str | None = None
+
+    @property
+    def column_positions(self) -> tuple[int, ...]:
+        positions = []
+        for segment in self.columns.split(","):
+            first, _, last, _ = range_boundaries(segment)
+            positions.extend(range(first, last + 1))
+        return tuple(positions)
+
+
+@dataclass(frozen=True)
+class SourceMatch:
+    role: str
+    sheet: str
 
 
 SPECS: dict[str, SourceSpec] = {
     "cartera": SourceSpec(
         "Cartera detallada", "Hoja1", 2,
-        "B:D,E,H,J,M,AL,AU,BG,DE,DI",
-        ("codigo_socio", "tipo_documento", "documento", "nombre", "agencia", "credito_id", "fecha_desembolso", "saldo_credito", "situacion_contable", "periodo", "marca_lista", "pep_socio"),
-        (("B1", "Cuenta socio"), ("D1", "Documento"), ("M1", "Fecha de desembolso"), ("AU1", "Situacion contable")),
-        "10/2026",
+        "B:D,E,H,J,M,AL,AU,BG",
+        ("codigo_socio", "tipo_documento", "documento", "nombre", "agencia", "credito_id", "fecha_desembolso", "saldo_credito", "situacion_contable", "periodo"),
+        (("B1", "Cuenta socio"), ("D1", "N° Documento"), ("M1", "Fecha de desembolso"), ("AU1", "Situacion contable")),
     ),
     "ahorros": SourceSpec(
         "Ahorros", "Hoja1", 11,
-        "B:D,E,G,X,AE:AG,AN:AO,BA:BB,BE:BF",
-        ("codigo_socio", "cuenta_id", "cuenta_numero", "agencia", "producto", "saldo_ahorros", "fecha_ultimo_mov", "es_inactiva", "caracteristica", "nombre", "documento", "fecha_proceso", "marca_lista", "familiaridad", "pep_socio"),
+        "B:D,E,G,X,AE:AG,AN:AO,BA",
+        ("codigo_socio", "cuenta_id", "cuenta_numero", "agencia", "producto", "saldo_ahorros", "fecha_ultimo_mov", "es_inactiva", "caracteristica", "nombre", "documento", "fecha_proceso"),
         (("B10", "COD. SOCIO"), ("AE10", "FECHA ULTIMO MOV."), ("AO10", "NRO. DOCUMENTO")),
-        "31/10/2026",
     ),
     "scoring": SourceSpec(
         "Scoring masivo", "Hoja1", 21,
         "B:C,E:F,H,J,U",
         ("codigo_scoring", "agencia", "fecha_scoring", "nombre", "documento", "nivel_cliente", "nivel_global"),
         (("B14", "CÓDIGO"), ("H14", "DOCUMENTO IDENTIDAD"), ("U14", "Nivel de Calificacion Global")),
-        "10/2026",
     ),
     "listas": SourceSpec(
-        "Listas de control", "D.Full  30-09-26", 2,
+        "Listas de control", "D.Full", 2,
         "B:D,E:I,J:K",
         ("tipo_lista", "tipo_documento", "documento", "nombre", "apellido_paterno", "apellido_materno", "cargo", "entidad", "fecha_inicio", "fecha_fin"),
-        (("B1", "Tipo de lista"), ("C1", "Tipo de documento"), ("D1", "N° de Documento")),
-        "30/09/2026",
+        (("B1", "Tipo de lista"), ("C1", "Tipo de documento"), ("D1", "N° de Documento"),
+         ("J1", "Fecha Inicio"), ("K1", "Fecha Fin")),
+        match_field="documento",
     ),
     "relacionados": SourceSpec(
         "Relacionados PEP", "PEP RELACIONADOS", 2,
         "C:E,F,J:K",
         ("documento_pep", "nombre_pep", "tipo_documento_rel", "documento_rel", "relacion", "fecha_informacion"),
-        (("C1", "DNI_ PEP"), ("F1", "DNIREL"), ("J1", "RELACION")),
-        "Según fecha de información",
+        (("C1", "DNI_ PEP"), ("F1", "DNIREL"), ("J1", "RELACION"), ("K1", "Fecha Información")),
+        match_field="documento_rel",
     ),
 }
 
@@ -67,36 +81,150 @@ class SourceSchemaError(ValueError):
     pass
 
 
-def read_source(content: bytes, role: str, filename: str, match_documents: set[str] | None = None) -> pd.DataFrame:
-    """Lee solo columnas necesarias, preserva documentos con ceros iniciales.
+def _header_key(value: object) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "").casefold().replace("º", "°"))
+    without_accents = "".join(char for char in text if not unicodedata.combining(char))
+    return " ".join(re.findall(r"[^\W_]+", without_accents))
 
-    La última columna de Ahorros BG no se utiliza: existen hojas auxiliares
-    superpuestas, y exclusivamente Hoja1 aporta el universo operacional.
-    """
+
+HEADER_ALIASES = {
+    "n documento": {"nro documento"},
+    "n de documento": {"nro de documento", "numero de documento"},
+    "fecha inicio": {"fecha de inicio"},
+    "fecha fin": {"fecha de fin"},
+    "fecha informacion": {"fecha de informacion"},
+}
+
+
+def _missing_operational_headers(rows, spec: SourceSpec) -> list[str]:
+    header_row = spec.first_data_row - 1
+    headers = rows[header_row - 1] if header_row <= len(rows) else ()
+    checked_addresses = {address for address, _ in spec.header_checks}
+    missing = []
+    for column, field in zip(spec.column_positions, spec.names, strict=True):
+        address = f"{get_column_letter(column)}{header_row}"
+        if address not in checked_addresses and (column > len(headers) or not _header_key(headers[column - 1])):
+            missing.append(f"{field} ({address})")
+    return missing
+
+
+def _sheet_candidates(
+    workbook, roles: Collection[str], sheet_name: str | None = None,
+) -> tuple[tuple[SourceMatch, ...], str]:
+    matches: list[SourceMatch] = []
+    closest = None
+    inspection_width = max(29, *(max(SPECS[role].column_positions) for role in roles))
+    for sheet in workbook.worksheets:
+        if sheet_name is not None and sheet.title != sheet_name:
+            continue
+        # Solo se inspeccionan filas de encabezado, incluso para listas masivas.
+        width = inspection_width if workbook.read_only else min(sheet.max_column, inspection_width)
+        height = 15 if workbook.read_only else min(sheet.max_row, 15)
+        rows = tuple(sheet.iter_rows(min_row=1, max_row=height, max_col=width, values_only=True))
+        for role in roles:
+            spec = SPECS[role]
+            missing = []
+            for address, label in spec.header_checks:
+                row, column = coordinate_to_tuple(address)
+                actual = _header_key(rows[row - 1][column - 1]) if row <= len(rows) and column <= width else ""
+                expected = _header_key(label)
+                if actual != expected and actual not in HEADER_ALIASES.get(expected, ()):
+                    missing.append(f"{address} ('{label}')")
+            issues = []
+            if missing:
+                issues.append("encabezados esperados en " + ", ".join(missing))
+            if role in {"cartera", "ahorros"}:
+                missing_fields = _missing_operational_headers(rows, spec)
+                if missing_fields:
+                    issues.append("faltan encabezados obligatorios para " + ", ".join(missing_fields))
+            if role == "scoring" and any(value is not None for row in rows[13:15] for value in row[21:29]):
+                issues.append("el Scoring ya contiene columnas desde V; carga el Excel original sin agregaciones")
+            if not issues:
+                matches.append(SourceMatch(role, sheet.title))
+                continue
+            # El nombre histórico de la hoja solo aporta contexto al diagnóstico.
+            title = sheet.title.casefold()
+            hint = spec.sheet_hint.casefold()
+            usual_name = title == hint or title.startswith(hint + " ")
+            rank = (len(spec.header_checks) - len(missing), usual_name)
+            if closest is None or rank > closest[0]:
+                closest = (rank, f"{spec.title}, hoja «{sheet.title}»: " + "; ".join(issues))
+    if closest is None:
+        return tuple(matches), "No se encontró una hoja de cálculo"
+    if len(roles) > 1 and closest[0][0] == 0:
+        return tuple(matches), "No se detectaron encabezados de las plantillas"
+    return tuple(matches), closest[1]
+
+
+def _open_source(content: bytes, filename: str):
     if not filename.lower().endswith(".xlsx"):
-        raise SourceSchemaError(f"{role}: para este formato confirmado se requiere un archivo .xlsx.")
+        raise SourceSchemaError(f"{filename}: se requiere un archivo .xlsx.")
+    try:
+        return load_workbook(BytesIO(content), read_only=True, data_only=True)
+    except Exception as exc:
+        raise SourceSchemaError(f"{filename}: no se pudo abrir el Excel ({type(exc).__name__}).") from exc
+
+
+def detect_sources(content: bytes, filename: str) -> tuple[SourceMatch, ...]:
+    """Devuelve todas las combinaciones compatibles de fuente y hoja del libro."""
+    workbook = _open_source(content, filename)
+    try:
+        matches, detail = _sheet_candidates(workbook, SPECS)
+    except Exception as exc:
+        raise SourceSchemaError(f"{filename}: no se pudieron leer las hojas ({type(exc).__name__}).") from exc
+    finally:
+        workbook.close()
+    if not matches:
+        raise SourceSchemaError(f"{filename}: ninguna hoja tiene una estructura compatible. {detail}.")
+    return matches
+
+
+def resolve_source_sheet(workbook, role: str, sheet_name: str | None = None) -> str:
+    matches, detail = _sheet_candidates(workbook, (role,), sheet_name)
+    if not matches:
+        raise SourceSchemaError(f"Estructura incompatible: {detail}.")
+    if len(matches) > 1:
+        sheets = ", ".join(f"«{match.sheet}»" for match in matches)
+        raise SourceSchemaError(f"{SPECS[role].title}: hay varias hojas compatibles ({sheets}). Selecciona una hoja.")
+    return matches[0].sheet
+
+
+def duplicate_source_errors(uploads: list[tuple[str, str, SourceMatch | None]]) -> list[str]:
+    """Revisa archivos con contenido idéntico y categorías asignadas más de una vez."""
+    digest_counts = Counter(digest for _, digest, _ in uploads)
+    role_counts = Counter(match.role for _, _, match in uploads if match is not None)
+    repeated_files = dict.fromkeys(filename for filename, digest, _ in uploads if digest_counts[digest] > 1)
+    repeated_roles = [SPECS[role].title for role, count in role_counts.items() if count > 1]
+    errors = []
+    if repeated_files:
+        errors.append("Hay archivos con contenido idéntico: " + ", ".join(repeated_files) + ".")
+    if repeated_roles:
+        errors.append("Debe haber un solo archivo por categoría. Revisa: " + ", ".join(repeated_roles) + ".")
+    return errors
+
+
+def read_source(
+    content: bytes,
+    role: str,
+    filename: str,
+    match_documents: set[str] | None = None,
+    *,
+    sheet_name: str | None = None,
+) -> pd.DataFrame:
+    """Lee la hoja validada y conserva como texto los documentos con ceros iniciales."""
     spec = SPECS[role]
     try:
-        wb = load_workbook(BytesIO(content), read_only=True, data_only=True)
+        wb = _open_source(content, filename)
         try:
-            if spec.sheet not in wb.sheetnames:
-                raise SourceSchemaError(f"{spec.title}: no se encontró la hoja '{spec.sheet}'.")
-            ws = wb[spec.sheet]
-            for address, label in spec.header_checks:
-                current = str(ws[address].value or "").strip().casefold()
-                if label.casefold() not in current:
-                    raise SourceSchemaError(
-                        f"{spec.title}: cambió la estructura en {address} "
-                        f"(se esperaba '{label}'). Se debe revisar el mapeo."
-                    )
+            sheet_name = resolve_source_sheet(wb, role, sheet_name)
         finally:
             wb.close()
-        if role in {"listas", "relacionados"} and match_documents is not None:
+        if spec.match_field is not None and match_documents is not None:
             from .fastxlsx import read_filtered
-            frame = read_filtered(content, spec, match_documents)
+            frame = read_filtered(content, spec, match_documents, sheet_name=sheet_name)
         else:
             frame = pd.read_excel(
-                BytesIO(content), engine="openpyxl", sheet_name=spec.sheet,
+                BytesIO(content), engine="openpyxl", sheet_name=sheet_name,
                 usecols=spec.columns, skiprows=spec.first_data_row-1,
                 header=None, names=list(spec.names), dtype="string",
                 na_filter=False,
@@ -112,14 +240,28 @@ def read_source(content: bytes, role: str, filename: str, match_documents: set[s
         raise SourceSchemaError(f"{spec.title}: no se pudo leer la fuente ({type(exc).__name__}).") from exc
 
 
-def source_manifest(files: dict[str, tuple[str, bytes]]) -> pd.DataFrame:
+def _referential_cutoff(role: str, sheet_name: str) -> str:
+    if role == "relacionados":
+        return "Según fecha de información"
+    if role == "listas":
+        date = re.fullmatch(r"D\.Full\s+(\d{2}-\d{2}-\d{2}(?:\d{2})?)", sheet_name, re.IGNORECASE)
+        if date:
+            date_text = date[1]
+            try:
+                return datetime.strptime(date_text, "%d-%m-%y" if len(date_text) == 8 else "%d-%m-%Y").strftime("%d/%m/%Y")
+            except ValueError:
+                pass
+    return ""
+
+
+def source_manifest(files: dict[str, tuple[str, bytes, str]]) -> pd.DataFrame:
     return pd.DataFrame([
         {
             "Fuente": SPECS[k].title,
             "Archivo": filename,
-            "Hoja": SPECS[k].sheet,
-            "Corte referencial": SPECS[k].cutoff,
+            "Hoja": sheet_name,
+            "Corte referencial": _referential_cutoff(k, sheet_name),
             "SHA256": sha256(blob).hexdigest(),
         }
-        for k, (filename, blob) in files.items()
+        for k, (filename, blob, sheet_name) in files.items()
     ])
