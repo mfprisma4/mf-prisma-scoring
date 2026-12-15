@@ -6,6 +6,7 @@ Las coincidencias son indicios sujetos a validación de Cumplimiento.
 from __future__ import annotations
 
 from hashlib import sha256
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import unicodedata
 
@@ -170,7 +171,7 @@ else:
     with download_col:
         st.download_button(
             "Descargar Scoring enriquecido", st.session_state["report"],
-            file_name="MF_PRISMA_Scoring_Original_Enriquecido.xlsx",
+            file_name=f"MF_PRISMA_Scoring_Enriquecido_{datetime.now(timezone(timedelta(hours=-5))):%Y-%m-%d_%H-%M-%S}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary", use_container_width=True,
         )

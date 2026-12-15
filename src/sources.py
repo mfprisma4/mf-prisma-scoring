@@ -77,6 +77,14 @@ SPECS: dict[str, SourceSpec] = {
 }
 
 
+SCORING_DETAILED_SPEC = SourceSpec(
+    "Scoring masivo (detallado)", "Hoja1", 21,
+    "B:C,E,G,U,AR",
+    ("codigo_scoring", "agencia", "nombre", "documento", "nivel_cliente", "nivel_global"),
+    (("B14", "CÓDIGO"), ("G14", "DOCUMENTO IDENTIDAD"),
+     ("AR14", "Nivel de Calificacion Global")),
+)
+
 class SourceSchemaError(ValueError):
     pass
 
@@ -96,6 +104,33 @@ HEADER_ALIASES = {
 }
 
 
+def scoring_layout(sheet) -> tuple[str, int, int]:
+    """Formato, columna del documento y primera columna adicional.
+
+    Valida el encabezado de Scoring. Nunca determina el formato por nombre.
+    """
+    header = lambda addr: _header_key(sheet[addr].value)
+    code = _header_key("CÓDIGO")
+    doc = _header_key("DOCUMENTO IDENTIDAD")
+    global_label = _header_key("Nivel de Calificacion Global")
+    if header("B14") == code and header("G14") == doc and header("AR14") == global_label:
+        return ("detallado", 7, 45)  # G, AS
+    if header("B14") == code and header("H14") == doc and header("U14") == global_label:
+        return ("resumen", 8, 22)  # H, V
+    raise SourceSchemaError("Scoring: encabezados incompatibles con Resumen o Detallado.")
+
+
+def _scoring_spec_from_headers(rows) -> SourceSpec:
+    """Selecciona las columnas correctas para el formato, desde las cabeceras."""
+    if len(rows) >= 14 and len(rows[13]) >= 44:
+        row = rows[13]
+        if (_header_key(row[1]) == _header_key("CÓDIGO")
+                and _header_key(row[6]) == _header_key("DOCUMENTO IDENTIDAD")
+                and _header_key(row[43]) == _header_key("Nivel de Calificacion Global")):
+            return SCORING_DETAILED_SPEC
+    return SPECS["scoring"]
+
+
 def _missing_operational_headers(rows, spec: SourceSpec) -> list[str]:
     header_row = spec.first_data_row - 1
     headers = rows[header_row - 1] if header_row <= len(rows) else ()
@@ -113,7 +148,7 @@ def _sheet_candidates(
 ) -> tuple[tuple[SourceMatch, ...], str]:
     matches: list[SourceMatch] = []
     closest = None
-    inspection_width = max(29, *(max(SPECS[role].column_positions) for role in roles))
+    inspection_width = max(52, *(max(SPECS[role].column_positions) for role in roles))
     for sheet in workbook.worksheets:
         if sheet_name is not None and sheet.title != sheet_name:
             continue
@@ -122,7 +157,7 @@ def _sheet_candidates(
         height = 15 if workbook.read_only else min(sheet.max_row, 15)
         rows = tuple(sheet.iter_rows(min_row=1, max_row=height, max_col=width, values_only=True))
         for role in roles:
-            spec = SPECS[role]
+            spec = _scoring_spec_from_headers(rows) if role == "scoring" else SPECS[role]
             missing = []
             for address, label in spec.header_checks:
                 row, column = coordinate_to_tuple(address)
@@ -137,8 +172,11 @@ def _sheet_candidates(
                 missing_fields = _missing_operational_headers(rows, spec)
                 if missing_fields:
                     issues.append("faltan encabezados obligatorios para " + ", ".join(missing_fields))
-            if role == "scoring" and any(value is not None for row in rows[13:15] for value in row[21:29]):
-                issues.append("el Scoring ya contiene columnas desde V; carga el Excel original sin agregaciones")
+            if role == "scoring":
+                original_end = max(spec.column_positions)
+                if any(value is not None for row in rows[13:15]
+                       for value in row[original_end:original_end + 8]):
+                    issues.append("el Scoring ya contiene columnas adicionales; carga el original sin agregaciones")
             if not issues:
                 matches.append(SourceMatch(role, sheet.title))
                 continue
@@ -217,6 +255,8 @@ def read_source(
         wb = _open_source(content, filename)
         try:
             sheet_name = resolve_source_sheet(wb, role, sheet_name)
+            if role == "scoring" and scoring_layout(wb[sheet_name])[0] == "detallado":
+                spec = SCORING_DETAILED_SPEC
         finally:
             wb.close()
         if spec.match_field is not None and match_documents is not None:
@@ -230,6 +270,10 @@ def read_source(
                 na_filter=False,
             )
             # Los índices de fila de origen se conservan incluso en registros rechazados.
+            if role == "scoring" and spec is SCORING_DETAILED_SPEC:
+                # El detallado no contiene la fecha individual de scoring.
+                # Se conserva el contrato del motor sin inventar una fecha.
+                frame.insert(2, "fecha_scoring", "")
             frame["fila_origen"] = pd.RangeIndex(start=spec.first_data_row, stop=spec.first_data_row + len(frame))
             frame.attrs["filas_fuente"] = len(frame)
         frame["fuente"] = role

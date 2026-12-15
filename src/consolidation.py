@@ -194,17 +194,25 @@ def consolidate(raw: dict[str, pd.DataFrame]) -> Result:
         agg_inputs[role] = pd.concat([df[~nonempty], df[nonempty].drop_duplicates(["clave", item])], ignore_index=True)
 
     s = s.assign(fecha_dt=pd.to_datetime(s["fecha_scoring"], dayfirst=True, errors="coerce"))
-    _flag_issue(issues, "scoring", "FECHA_SCORING_INVALIDA", s[s.fecha_dt.isna()], "La fecha de Scoring no se puede ordenar.")
+    if s.fecha_dt.isna().all():
+        issues.append({
+            "fuente": SPECS["scoring"].title,
+            "categoria": "FECHA_SCORING_NO_DISPONIBLE",
+            "fila_origen": "", "documento": "",
+            "detalle": "El Scoring detallado no trae fecha por registro; las calificaciones duplicadas se revisan sin elegir una fecha.",
+        })
+    else:
+        _flag_issue(issues, "scoring", "FECHA_SCORING_INVALIDA", s[s.fecha_dt.isna()], "La fecha de Scoring no se puede ordenar.")
     for key, group in s.groupby("clave", sort=False):
         if len(group) > 1:
-            recent = group[group.fecha_dt.eq(group.fecha_dt.max())]
+            recent = group[group.fecha_dt.eq(group.fecha_dt.max())] if group.fecha_dt.notna().any() else group
             if recent["nivel_global"].map(normalized_token).nunique() > 1:
                 _flag_issue(issues, "scoring", "SCORING_CONFLICTIVO", recent, "Dos calificaciones globales distintas en la última fecha; no se decide automáticamente.")
     s = s.sort_values(["fecha_dt", "fila_origen"], ascending=[False, False], na_position="last")
     # Las claves en conflicto no reciben una calificación definitiva automática.
     conflicts = set()
     for key, group in s.groupby("clave"):
-        recent = group[group.fecha_dt.eq(group.fecha_dt.max())]
+        recent = group[group.fecha_dt.eq(group.fecha_dt.max())] if group.fecha_dt.notna().any() else group
         if len(recent) > 1 and recent.nivel_global.map(normalized_token).nunique() > 1:
             conflicts.add(key)
     s1 = s.drop_duplicates("clave", keep="first").copy()
