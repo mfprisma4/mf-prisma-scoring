@@ -236,7 +236,7 @@ def test_rejects_incompatible_headers_even_with_expected_filename_and_sheet(role
 def test_rejects_corrupt_and_previously_enriched_scoring_workbooks():
     workbook = workbook_for("scoring", "Hoja1")
     workbook.active["V14"] = "PEP"
-    with pytest.raises(SourceSchemaError, match="Excel original"):
+    with pytest.raises(SourceSchemaError, match="original sin agregaciones"):
         detect_sources(excel_bytes(workbook), "scoring.xlsx")
 
     with pytest.raises(SourceSchemaError, match="no se pudo abrir"):
