@@ -9,3 +9,5 @@ __pycache__/
 *.sqlite
 .env
 .streamlit/secrets.toml
+
+mf-prisma-scoring/
